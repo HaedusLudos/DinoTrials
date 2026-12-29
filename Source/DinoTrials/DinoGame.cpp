@@ -14,6 +14,7 @@
 #include "InputCoreTypes.h"
 #include "GameFramework/GameUserSettings.h"
 #include "Misc/App.h"
+#include "EngineUtils.h"
 
 AFieldObject::AFieldObject()
 {
@@ -41,6 +42,7 @@ ADinoSurvivor::ADinoSurvivor()
     Camera->bUsePawnControlRotation = true;
     bUseControllerRotationYaw = true;
     GetCharacterMovement()->bOrientRotationToMovement = false;
+    GetCharacterMovement()->GetNavAgentPropertiesRef().bCanCrouch = true;
     GetCharacterMovement()->MaxWalkSpeed = 420;
 }
 void ADinoSurvivor::SetupPlayerInputComponent(UInputComponent* Input)
@@ -50,12 +52,19 @@ void ADinoSurvivor::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindAxis(TEXT("Right"), this, &ADinoSurvivor::MoveRight);
     Input->BindAxis(TEXT("Turn"), this, &ADinoSurvivor::TurnLook);
     Input->BindAxis(TEXT("Look"), this, &ADinoSurvivor::PitchLook);
-    Input->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ACharacter::Jump);
+    Input->BindKey(EKeys::SpaceBar, IE_Pressed, this, &ADinoSurvivor::JumpOrFish);
     Input->BindKey(EKeys::SpaceBar, IE_Released, this, &ACharacter::StopJumping);
     Input->BindKey(EKeys::LeftShift, IE_Pressed, this, &ADinoSurvivor::SprintStart);
     Input->BindKey(EKeys::LeftShift, IE_Released, this, &ADinoSurvivor::SprintStop);
     Input->BindKey(EKeys::E, IE_Pressed, this, &ADinoSurvivor::Interact);
-    Input->BindKey(EKeys::C, IE_Pressed, this, &ADinoSurvivor::Craft);
+    Input->BindKey(EKeys::C, IE_Pressed, this, &ADinoSurvivor::ToggleCraftMenu);
+    Input->BindKey(EKeys::Up, IE_Pressed, this, &ADinoSurvivor::PreviousRecipe);
+    Input->BindKey(EKeys::Down, IE_Pressed, this, &ADinoSurvivor::NextRecipe);
+    Input->BindKey(EKeys::Enter, IE_Pressed, this, &ADinoSurvivor::ConfirmRecipe);
+    Input->BindKey(EKeys::LeftControl, IE_Pressed, this, &ADinoSurvivor::CrouchStart);
+    Input->BindKey(EKeys::LeftControl, IE_Released, this, &ADinoSurvivor::CrouchStop);
+    Input->BindKey(EKeys::G, IE_Pressed, this, &ADinoSurvivor::PlaceFurniture);
+    Input->BindKey(EKeys::Z, IE_Pressed, this, &ADinoSurvivor::Sleep);
     Input->BindKey(EKeys::B, IE_Pressed, this, &ADinoSurvivor::Shelter);
     Input->BindKey(EKeys::F, IE_Pressed, this, &ADinoSurvivor::Eat);
     Input->BindKey(EKeys::R, IE_Pressed, this, &ADinoSurvivor::Drink);
@@ -64,21 +73,33 @@ void ADinoSurvivor::SetupPlayerInputComponent(UInputComponent* Input)
     Input->BindKey(EKeys::L, IE_Pressed, this, &ADinoSurvivor::NextLocation);
     Input->BindKey(EKeys::K, IE_Pressed, this, &ADinoSurvivor::NextKit);
     Input->BindKey(EKeys::P, IE_Pressed, this, &ADinoSurvivor::ToggleSettings);
+    Input->BindKey(EKeys::N, IE_Pressed, this, &ADinoSurvivor::AdvanceTime);
     Input->BindKey(EKeys::One, IE_Pressed, this, &ADinoSurvivor::SettingVideo);
     Input->BindKey(EKeys::Two, IE_Pressed, this, &ADinoSurvivor::SettingAudio);
     Input->BindKey(EKeys::Three, IE_Pressed, this, &ADinoSurvivor::SettingGameplay);
 }
 void ADinoSurvivor::MoveForward(float V)
 {
+    if (bCraftMenu || bSettings || bFishing || Health <= 0.f) return;
     if (Controller) AddMovementInput(FRotationMatrix(FRotator(0,Controller->GetControlRotation().Yaw,0)).GetUnitAxis(EAxis::X), V);
 }
 void ADinoSurvivor::MoveRight(float V)
 {
+    if (bCraftMenu || bSettings || bFishing || Health <= 0.f) return;
     if (Controller) AddMovementInput(FRotationMatrix(FRotator(0,Controller->GetControlRotation().Yaw,0)).GetUnitAxis(EAxis::Y), V);
 }
 void ADinoSurvivor::TurnLook(float V) { AddControllerYawInput(V * (0.4f + 0.3f * SensitivityLevel)); }
 void ADinoSurvivor::PitchLook(float V) { AddControllerPitchInput(V * (0.4f + 0.3f * SensitivityLevel)); }
-void ADinoSurvivor::ToggleSettings() { bSettings = !bSettings; }
+void ADinoSurvivor::ToggleSettings() { if (bFishing) return; bSettings = !bSettings; if (bSettings) bCraftMenu = false; }
+void ADinoSurvivor::AdvanceTime()
+{
+    if (!bSettings)
+        if (ADinoGameMode* Mode = Cast<ADinoGameMode>(GetWorld()->GetAuthGameMode()))
+        {
+            Mode->AdvanceClock();
+            Notify(TEXT("Time advanced by six hours."));
+        }
+}
 void ADinoSurvivor::SettingVideo()
 {
     if (!bSettings) return;
@@ -102,19 +123,29 @@ void ADinoSurvivor::Tick(float D)
 {
     Super::Tick(D);
     if (MessageTime > 0) MessageTime -= D;
-    const bool MovingFast = bSprint && Energy > 1 && GetVelocity().Size2D() > 10;
-    GetCharacterMovement()->MaxWalkSpeed = MovingFast ? 680 : 420;
+    const bool MovingFast = bSprint && !bIsCrouched && Energy > 5 && GetVelocity().Size2D() > 10;
+    GetCharacterMovement()->MaxWalkSpeed = MovingFast ? 680 : (Energy < 15 ? 260 : 420);
+    GetCharacterMovement()->MaxWalkSpeedCrouched = 200;
     if (!bHunter)
     {
-        Hunger = FMath::Max(0.f, Hunger - D * 0.10f);
-        Thirst = FMath::Max(0.f, Thirst - D * 0.16f);
-        Energy = FMath::Clamp(Energy + D * (MovingFast ? -9.f : 3.f), 0.f, 100.f);
+        AdvanceNeeds(D, MovingFast);
+        if (bFishing) FishingTime += D;
+        AwarenessTimer += D;
+        if (AwarenessTimer >= 0.25f)
+        {
+            UpdateAwareness(AwarenessTimer);
+            AwarenessTimer = 0.f;
+        }
         bSheltered = false;
         for (const FVector& S : Shelters)
             if (FVector::DistSquared2D(GetActorLocation(), S) < FMath::Square(220.f) && FMath::Abs(GetActorLocation().Z-S.Z) < 300)
                 { bSheltered = true; break; }
-        const float Ambient = bSheltered ? 37.f : ADinoGameMode::AmbientTemperature(GetWorld()->GetTimeSeconds());
-        Temperature = FMath::FInterpTo(Temperature, Ambient, D, 0.1f);
+        const float Ambient = ADinoGameMode::AmbientTemperature(ADinoGameMode::CycleTime(GetWorld()));
+        float Target = 37.f + (Ambient - 22.f) * 0.13f;
+        if (bSheltered) Target = FMath::Lerp(Target, 37.f, 0.7f);
+        if (Crafted[static_cast<int32>(ERecipeItem::LeafPoncho)] > 0 && Target < 37.f)
+            Target = FMath::Lerp(Target, 37.f, 0.45f);
+        Temperature = FMath::FInterpTo(Temperature, Target, D, 0.05f);
     }
 }
 void ADinoSurvivor::Notify(const FString& S) { Message = S; MessageTime = 4; }
@@ -143,7 +174,8 @@ FString ADinoSurvivor::KitName() const
 }
 void ADinoSurvivor::Interact()
 {
-    if (bSettings) return;
+    if (bSettings || bCraftMenu || Health <= 0.f) return;
+    if (bFishing) { FishingAttempt(); return; }
     AFieldObject* Obj = Focus();
     if (!Obj) { Notify(TEXT("Move closer and aim at an object.")); return; }
     if (bHunter)
@@ -166,38 +198,16 @@ void ADinoSurvivor::Interact()
     case EFieldKind::PlantFood: ++Food; break;
     case EFieldKind::Water: ++Water; break;
     case EFieldKind::Fish:
-        if (Tools < 1) { Notify(TEXT("Craft a gathering tool first.")); return; }
-        ++Food; break;
+        if (Crafted[static_cast<int32>(ERecipeItem::Spear)] < 1) { Notify(TEXT("A spear is required to start fishing.")); return; }
+        bFishing = true; FishingTime = 0.f; FishingHits = 0; FishingSpot = Obj;
+        Notify(TEXT("Press E or Space when the marker enters the green zone."));
+        return;
+    case EFieldKind::Bed: Sleep(); return;
+    case EFieldKind::Tanner: Notify(TEXT("Tanner workstation placed.")); return;
     default: Notify(TEXT("Nothing to gather here.")); return;
     }
     Notify(TEXT("Collected ") + Obj->Label);
-    Obj->Destroy();
-}
-void ADinoSurvivor::Craft()
-{
-    if (bHunter || bSettings) return;
-    if (Sticks >= 2 && Stone >= 1) { Sticks -= 2; --Stone; ++Tools; Notify(TEXT("Gathering tool crafted.")); }
-    else Notify(TEXT("Tool requires 2 sticks and 1 stone."));
-}
-void ADinoSurvivor::Shelter()
-{
-    if (bHunter || bSettings) return;
-    if (Leaves < 3 || Sticks < 2) { Notify(TEXT("Shelter requires 3 leaves and 2 sticks.")); return; }
-    FVector Pos = GetActorLocation() + GetActorForwardVector() * 250;
-    Pos.Z = GetActorLocation().Z - GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 110;
-    FActorSpawnParameters P; P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-    auto Piece = [this,&P](FVector At, FVector Size)
-    {
-        AFieldObject* Part = GetWorld()->SpawnActor<AFieldObject>(At, FRotator::ZeroRotator, P);
-        if (Part) Part->Configure(EFieldKind::Shelter, TEXT("Shelter"), Size, FLinearColor(.32,.22,.08), false);
-    };
-    Piece(Pos + FVector(0,0,110), FVector(2.5,2.5,.2));
-    Piece(Pos + FVector(0,110,0), FVector(2.5,.2,2.2));
-    Piece(Pos + FVector(0,-110,0), FVector(2.5,.2,2.2));
-    Piece(Pos + FVector(110,0,0), FVector(.2,2.2,2.2));
-    Shelters.Add(Pos);
-    Leaves -= 3; Sticks -= 2;
-    Notify(TEXT("Shelter built. Temperature stabilised."));
+    Obj->Harvest();
 }
 void ADinoSurvivor::Eat()
 {
@@ -211,7 +221,7 @@ void ADinoSurvivor::Drink()
 }
 void ADinoSurvivor::ToggleMode()
 {
-    if (bSettings) return;
+    if (bSettings || bCraftMenu || bFishing || Health <= 0.f) return;
     bHunter = !bHunter;
     if (bHunter)
     {

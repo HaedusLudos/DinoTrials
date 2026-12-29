@@ -16,4 +16,19 @@ bool FDinoClimateTest::RunTest(const FString& Parameters)
     TestTrue(TEXT("Season repeats"), FMath::IsNearlyEqual(ADinoGameMode::AmbientTemperature(0), ADinoGameMode::AmbientTemperature(28 * 1200.f), 0.01f));
     return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FDinoRecipeTest, "DinoTrials.Survival.Recipes",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FDinoRecipeTest::RunTest(const FString& Parameters)
+{
+    for (int32 I=0; I<static_cast<int32>(ERecipeItem::Count); ++I)
+    {
+        const FDinoRecipe& R = DinoRecipe(static_cast<ERecipeItem>(I));
+        TestTrue(FString::Printf(TEXT("Recipe %d has valid costs"), I),
+            R.Leaves >= 0 && R.Sticks >= 0 && R.Stone >= 0 && R.Leaves + R.Sticks + R.Stone > 0);
+    }
+    TestEqual(TEXT("Bed leaf cost"), DinoRecipe(ERecipeItem::Bed).Leaves, 12);
+    return true;
+}
 #endif
